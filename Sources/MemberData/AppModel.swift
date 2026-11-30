@@ -56,8 +56,33 @@ public struct DomainState: Identifiable, Equatable {
     public var warning: String?
     public var lastError: String?
     public var bodyText = ""
+    public var receivedText = ""
+    public var givenText = ""
+    public var receivedIncluded = true
+    public var givenIncluded = true
 
     public var id: String { domain.rawValue }
+
+    public func records(matching side: RecommendationSide?) -> [SnapshotRecord] {
+        guard domain == .recommendations, let side else { return records }
+        return records.filter(side.matches)
+    }
+
+    public func text(matching side: RecommendationSide?) -> String {
+        guard domain == .recommendations, let side else { return bodyText }
+        switch side {
+        case .received: return receivedText
+        case .given: return givenText
+        }
+    }
+
+    public func isIncluded(_ side: RecommendationSide?) -> Bool {
+        guard domain == .recommendations, let side else { return includeInFetch }
+        switch side {
+        case .received: return receivedIncluded
+        case .given: return givenIncluded
+        }
+    }
 
     public enum Phase: Equatable {
         case idle
@@ -118,9 +143,15 @@ public final class AppModel {
     }
 
     public var exportRecordCount: Int {
-        domains.filter { state in
-            state.includeInFetch && !state.bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }.count
+        domains.reduce(0) { count, state in
+            if state.domain == .recommendations {
+                return count + RecommendationSide.allCases.filter { side in
+                    state.isIncluded(side) && !state.text(matching: side).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }.count
+            }
+            let included = state.includeInFetch && !state.bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return count + (included ? 1 : 0)
+        }
     }
 
     public func onLaunch() {
@@ -200,6 +231,10 @@ public final class AppModel {
     public func setIncluded(_ domain: SnapshotDomain, _ included: Bool) {
         update(domain) { state in
             state.includeInFetch = included
+            if state.domain == .recommendations {
+                state.receivedIncluded = included
+                state.givenIncluded = included
+            }
             if included, !state.records.isEmpty, state.selectedRecordIDs.isEmpty {
                 state.selectedRecordIDs = Set(state.records.map(\.id))
             }
@@ -211,6 +246,10 @@ public final class AppModel {
         for domain in target {
             update(domain) { state in
                 state.includeInFetch = included
+                if state.domain == .recommendations {
+                    state.receivedIncluded = included
+                    state.givenIncluded = included
+                }
                 if included, !state.records.isEmpty, state.selectedRecordIDs.isEmpty {
                     state.selectedRecordIDs = Set(state.records.map(\.id))
                 }
@@ -251,6 +290,52 @@ public final class AppModel {
             }
         }
         updateStatus()
+    }
+
+    public func setRecommendationIncluded(_ side: RecommendationSide, _ included: Bool) {
+        update(.recommendations) { state in
+            switch side {
+            case .received: state.receivedIncluded = included
+            case .given: state.givenIncluded = included
+            }
+            state.includeInFetch = state.receivedIncluded || state.givenIncluded
+        }
+        updateStatus()
+    }
+
+    public func setSectionText(_ text: String, domain: SnapshotDomain, side: RecommendationSide?) {
+        guard let index = domains.firstIndex(where: { $0.domain == domain }) else { return }
+        if domain == .recommendations, let side {
+            switch side {
+            case .received where domains[index].receivedText != text:
+                domains[index].receivedText = text
+            case .given where domains[index].givenText != text:
+                domains[index].givenText = text
+            default:
+                break
+            }
+            return
+        }
+        setBodyText(text, for: domain)
+    }
+
+    public func exportSections() -> [ExportedSection] {
+        domains.flatMap { state -> [ExportedSection] in
+            if state.domain == .recommendations {
+                return RecommendationSide.allCases.compactMap { side in
+                    guard state.isIncluded(side) else { return nil }
+                    return ExportedSection(
+                        domain: state.domain,
+                        content: state.text(matching: side),
+                        title: side.title,
+                        summary: side.summary,
+                        exportName: side.exportName
+                    )
+                }
+            }
+            guard state.includeInFetch else { return [] }
+            return [ExportedSection(domain: state.domain, content: state.bodyText)]
+        }
     }
 
     public func setBodyText(_ text: String, for domain: SnapshotDomain) {
@@ -297,9 +382,7 @@ public final class AppModel {
 
     public func export(_ format: ExportFormat) {
         prepareExport?()
-        let sections = domains.filter(\.includeInFetch).map {
-            ExportedSection(domain: $0.domain, content: $0.bodyText)
-        }
+        let sections = exportSections()
         let meaningful = sections.filter {
             !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
@@ -419,6 +502,8 @@ public final class AppModel {
             state.selectedRecordIDs = []
             state.pagesFetched = 0
             state.bodyText = ""
+            state.receivedText = ""
+            state.givenText = ""
         }
         log("\(domain.title): started")
         updateStatus()
@@ -441,34 +526,45 @@ public final class AppModel {
             }
             guard generation == fetchGeneration else { return }
             let records = domains.first { $0.domain == domain }?.records ?? []
-            let text = await renderedBody(records)
+            let texts = await renderedTexts(for: domain, records: records)
             guard generation == fetchGeneration else { return }
             update(domain) { state in
                 state.phase = .loaded
-                state.bodyText = text
+                state.bodyText = texts.body
+                state.receivedText = texts.received
+                state.givenText = texts.given
             }
-            log(records.isEmpty ? "\(domain.title): no records" : "\(domain.title): finished with \(records.count) records")
+            if domain == .recommendations {
+                let received = records.filter(RecommendationSide.received.matches).count
+                log("Recommendations: finished with \(received) received, \(records.count - received) given")
+            } else {
+                log(records.isEmpty ? "\(domain.title): no records" : "\(domain.title): finished with \(records.count) records")
+            }
         } catch is CancellationError {
             guard generation == fetchGeneration else { return }
             let records = domains.first { $0.domain == domain }?.records ?? []
-            let text = await renderedBody(records)
+            let texts = await renderedTexts(for: domain, records: records)
             guard generation == fetchGeneration else { return }
             update(domain) { state in
                 if state.phase == .fetching {
                     state.phase = records.isEmpty ? .idle : .loaded
                 }
-                state.bodyText = text
+                state.bodyText = texts.body
+                state.receivedText = texts.received
+                state.givenText = texts.given
             }
             log("\(domain.title): cancelled")
         } catch let error as LinkedInError {
             guard generation == fetchGeneration else { return }
             let records = domains.first { $0.domain == domain }?.records ?? []
-            let text = await renderedBody(records)
+            let texts = await renderedTexts(for: domain, records: records)
             guard generation == fetchGeneration else { return }
             update(domain) { state in
                 state.lastError = error.userMessage
                 state.phase = records.isEmpty ? .failed : .loaded
-                state.bodyText = text
+                state.bodyText = texts.body
+                state.receivedText = texts.received
+                state.givenText = texts.given
             }
             log("\(domain.title): \(error.userMessage)")
             if case .unauthorized = error, alert == nil {
@@ -481,15 +577,26 @@ public final class AppModel {
         } catch {
             guard generation == fetchGeneration else { return }
             let records = domains.first { $0.domain == domain }?.records ?? []
-            let text = await renderedBody(records)
+            let texts = await renderedTexts(for: domain, records: records)
             guard generation == fetchGeneration else { return }
             update(domain) { state in
                 state.lastError = error.localizedDescription
                 state.phase = records.isEmpty ? .failed : .loaded
-                state.bodyText = text
+                state.bodyText = texts.body
+                state.receivedText = texts.received
+                state.givenText = texts.given
             }
             log("\(domain.title): \(error.localizedDescription)")
         }
+    }
+
+    private func renderedTexts(for domain: SnapshotDomain, records: [SnapshotRecord]) async -> (body: String, received: String, given: String) {
+        guard domain == .recommendations else {
+            return (await renderedBody(records), "", "")
+        }
+        async let received = renderedBody(records.filter(RecommendationSide.received.matches))
+        async let given = renderedBody(records.filter(RecommendationSide.given.matches))
+        return await ("", received, given)
     }
 
     private func renderedBody(_ records: [SnapshotRecord]) async -> String {

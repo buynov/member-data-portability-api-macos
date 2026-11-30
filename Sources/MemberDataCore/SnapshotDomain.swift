@@ -195,7 +195,7 @@ public enum SnapshotDomain: String, CaseIterable, Identifiable, Sendable {
         case .endorsements:
             Details("Endorsements", "Contains details of given and received endorsements.", .network, false)
         case .recommendations:
-            Details("Recommendations", "A list of recommendations received and given by the member.", .network, false)
+            Details("Recommendations", "Recommendations received and given by the member. Received records include a Status field; given records do not.", .network, false)
         case .groups:
             Details("Groups", "LinkedIn groups that the member is a part of.", .network, false)
         case .events:
@@ -317,5 +317,37 @@ public enum SnapshotDomain: String, CaseIterable, Identifiable, Sendable {
             self.preset = preset
             self.isSensitive = isSensitive
         }
+    }
+}
+
+public enum RecommendationSide: String, CaseIterable, Sendable {
+    case received
+    case given
+
+    public var title: String {
+        switch self {
+        case .received: "Recommendations received"
+        case .given: "Recommendations given"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .received: "Recommendations other members wrote for you. These records include a Status field."
+        case .given: "Recommendations you wrote for other members. These records have no Status field."
+        }
+    }
+
+    public var exportName: String {
+        switch self {
+        case .received: "RECOMMENDATIONS_RECEIVED"
+        case .given: "RECOMMENDATIONS_GIVEN"
+        }
+    }
+
+    /// Received recommendations are the rows that include a non-empty Status field, such as VISIBLE.
+    public func matches(_ record: SnapshotRecord) -> Bool {
+        let received = record.fields.contains { $0.key == "Status" && !$0.value.isBlank }
+        return self == .received ? received : !received
     }
 }

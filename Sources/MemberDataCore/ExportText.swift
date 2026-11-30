@@ -18,10 +18,12 @@ public struct ExportDocument: Sendable, Equatable {
     public struct Domain: Sendable, Equatable {
         public var domain: SnapshotDomain
         public var records: [SnapshotRecord]
+        public var exportName: String
 
-        public init(domain: SnapshotDomain, records: [SnapshotRecord]) {
+        public init(domain: SnapshotDomain, records: [SnapshotRecord], exportName: String? = nil) {
             self.domain = domain
             self.records = records
+            self.exportName = exportName ?? domain.rawValue
         }
     }
 
@@ -52,7 +54,7 @@ public struct ExportDocument: Sendable, Equatable {
     func jsonValue() -> JSONValue {
         let domainFields = domains.map { domain in
             JSONField(
-                key: domain.domain.rawValue,
+                key: domain.exportName,
                 value: .array(domain.records.map { .object($0.fields) })
             )
         }
@@ -93,7 +95,7 @@ public enum ExportText {
         let domains = sections.compactMap { section -> ExportDocument.Domain? in
             let records = SectionText.records(from: section.content)
             guard !records.isEmpty else { return nil }
-            return ExportDocument.Domain(domain: section.domain, records: records)
+            return ExportDocument.Domain(domain: section.domain, records: records, exportName: section.exportName)
         }
         return ExportDocument(exportedAt: exportedAt, domains: domains)
     }
@@ -106,9 +108,9 @@ public enum ExportText {
             "",
         ]
         for section in sections {
-            lines.append("## \(section.domain.title)")
+            lines.append("## \(section.title)")
             lines.append("")
-            lines.append("`\(section.domain.rawValue)`. \(section.domain.summary)")
+            lines.append("`\(section.exportName)`. \(section.summary)")
             lines.append("")
             let body = section.content.trimmingCharacters(in: .whitespacesAndNewlines)
             lines.append(body.isEmpty ? "_No values._" : section.content.trimmingCharacters(in: .newlines))

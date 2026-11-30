@@ -70,9 +70,15 @@ public enum SectionText {
 public struct ExportedSection: Sendable, Equatable {
     public var domain: SnapshotDomain
     public var content: String
+    public var title: String
+    public var summary: String
+    public var exportName: String
 
-    public init(domain: SnapshotDomain, content: String) {
+    public init(domain: SnapshotDomain, content: String, title: String? = nil, summary: String? = nil, exportName: String? = nil) {
         self.domain = domain
         self.content = content
+        self.title = title ?? domain.title
+        self.summary = summary ?? domain.summary
+        self.exportName = exportName ?? domain.rawValue
     }
 }

@@ -442,6 +442,7 @@ struct MemberDataChecksMain {
             try sectionTextRoundTrip()
             try jsonEdgesAndEncoding()
             try sectionTextEdges()
+            try recommendationStatusSplitsReceivedFromGiven()
             try exportFromSectionText()
             try domainCatalog()
             try await snapshotFailuresAndShapes()

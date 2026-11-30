@@ -52,6 +52,51 @@ func jsonEdgesAndEncoding() throws {
     try check(try TokenSanitizer.sanitize("'ab") == "'ab")
 }
 
+func recommendationStatusSplitsReceivedFromGiven() throws {
+    let received = SnapshotRecord(fields: [
+        JSONField(key: "First Name", value: .string("Ada")),
+        JSONField(key: "Status", value: .string("VISIBLE")),
+    ])
+    let given = SnapshotRecord(fields: [
+        JSONField(key: "First Name", value: .string("Grace")),
+        JSONField(key: "Text", value: .string("Well done")),
+    ])
+    let blankStatus = SnapshotRecord(fields: [
+        JSONField(key: "First Name", value: .string("Lin")),
+        JSONField(key: "Status", value: .string("  ")),
+    ])
+    try check(RecommendationSide.received.matches(received))
+    try check(RecommendationSide.given.matches(given))
+    try check(RecommendationSide.given.matches(blankStatus))
+    try check(!RecommendationSide.received.matches(given))
+
+    let sections = [
+        ExportedSection(
+            domain: .recommendations,
+            content: SectionText.render([received]),
+            title: RecommendationSide.received.title,
+            summary: RecommendationSide.received.summary,
+            exportName: RecommendationSide.received.exportName
+        ),
+        ExportedSection(
+            domain: .recommendations,
+            content: SectionText.render([given]),
+            title: RecommendationSide.given.title,
+            summary: RecommendationSide.given.summary,
+            exportName: RecommendationSide.given.exportName
+        ),
+    ]
+    let exportedAt = Date(timeIntervalSince1970: 0)
+    let json = ExportText.json(ExportText.structured(sections: sections, exportedAt: exportedAt))
+    try check(json.contains("\"RECOMMENDATIONS_RECEIVED\""))
+    try check(json.contains("\"RECOMMENDATIONS_GIVEN\""))
+    let markdown = ExportText.markdown(sections: sections, exportedAt: exportedAt)
+    try check(markdown.contains("## Recommendations received"))
+    try check(markdown.contains("## Recommendations given"))
+    try check(markdown.contains("Status: VISIBLE"))
+    try check(markdown.contains("Text: Well done"))
+}
+
 func sectionTextEdges() throws {
     let nested = SnapshotRecord(fields: [
         JSONField(key: "Meta", value: .object([JSONField(key: "City", value: .string("Sofia"))])),

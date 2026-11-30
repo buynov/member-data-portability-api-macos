@@ -211,6 +211,17 @@ func appModelFiltersAndFetch() async throws {
 
         model.setBodyText("Name: Ada", for: .skills)
         try check(model.exportRecordCount == 1)
+        guard let recommendations = model.domains.firstIndex(where: { $0.domain == .recommendations }) else {
+            throw CheckFailure("Recommendations section missing")
+        }
+        model.domains[recommendations].receivedText = "Status: VISIBLE"
+        model.domains[recommendations].givenText = "Text: Well done"
+        model.setRecommendationIncluded(.given, false)
+        try check(model.exportRecordCount == 2)
+        let exported = model.exportSections().filter { $0.domain == .recommendations }
+        try check(exported.map(\.title) == ["Recommendations received"])
+        model.domains[recommendations].receivedText = ""
+        model.domains[recommendations].givenText = ""
         model.setIncluded(.skills, false)
         try check(model.exportRecordCount == 0)
         model.domainFilter = .included

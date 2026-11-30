@@ -10,6 +10,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSSearc
     private let logText = NSTextView()
     private var renderedLogCount = 0
     private var fetchToolbarItem: NSToolbarItem?
+    private var resizeMeasureGeneration = 0
     private let scopeCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let searchField: NSSearchField = {
         let field = NSSearchField()
@@ -48,6 +49,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSSearc
         window.toolbar = makeToolbar()
         window.contentViewController = makeContent()
         window.center()
+        NotificationCenter.default.addObserver(self, selector: #selector(windowWillStartLiveResize(_:)), name: NSWindow.willStartLiveResizeNotification, object: window)
+        NotificationCenter.default.addObserver(self, selector: #selector(windowDidEndLiveResize(_:)), name: NSWindow.didEndLiveResizeNotification, object: window)
     }
 
     @available(*, unavailable)
@@ -57,14 +60,15 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSSearc
 
     func refresh() async {
         for state in model.domains {
-            guard let editor = sections[state.domain.rawValue] else { continue }
-            let incoming = state.bodyText
-            let heavy = incoming != editor.text && max(incoming.count, editor.text.count) > 1_500
-            let visible = isSectionVisible(state)
-            editor.isHidden = !visible
-            editor.apply(state)
-            if heavy, visible {
-                await yieldToRunLoop()
+            for editor in editors(for: state.domain) {
+                let incoming = state.text(matching: editor.side)
+                let heavy = incoming != editor.text && max(incoming.count, editor.text.count) > 1_500
+                let visible = isEditorVisible(editor)
+                editor.isHidden = !visible
+                editor.apply(state)
+                if heavy, visible {
+                    await yieldToRunLoop()
+                }
             }
         }
         applyFilter()
@@ -78,6 +82,40 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSSearc
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             DispatchQueue.main.async {
                 continuation.resume()
+            }
+        }
+    }
+
+    @objc private func windowWillStartLiveResize(_ notification: Notification) {
+        resizeMeasureGeneration += 1
+        for editor in sections.values {
+            editor.freezeBodyForResize()
+        }
+    }
+
+    @objc private func windowDidEndLiveResize(_ notification: Notification) {
+        resizeMeasureGeneration += 1
+        let generation = resizeMeasureGeneration
+        let editors = sections.values.sorted { $0.isOnScreen && !$1.isOnScreen }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                self?.measureBodies(editors, index: 0, generation: generation)
+            }
+        }
+    }
+
+    private func measureBodies(_ editors: [SectionEditor], index: Int, generation: Int) {
+        guard generation == resizeMeasureGeneration else { return }
+        var next = index
+        let start = ContinuousClock.now
+        while next < editors.count, start.duration(to: .now) < .milliseconds(12) {
+            editors[next].remeasureBody()
+            next += 1
+        }
+        guard next < editors.count else { return }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                self?.measureBodies(editors, index: next, generation: generation)
             }
         }
     }
@@ -102,7 +140,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSSearc
 
     func syncEditors() {
         for editor in sections.values {
-            model.setBodyText(editor.text, for: editor.domain)
+            model.setSectionText(editor.text, domain: editor.domain, side: editor.side)
         }
     }
 
@@ -166,13 +204,22 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSSearc
             heading.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             stack.setCustomSpacing(8, after: heading)
             for domain in SnapshotDomain.allCases where domain.group == group {
-                let editor = SectionEditor(domain: domain)
-                editor.onToggle = { [weak self] included in
-                    self?.model.setIncluded(domain, included)
+                let sides: [RecommendationSide?] = domain == .recommendations
+                    ? RecommendationSide.allCases.map { Optional($0) }
+                    : [nil]
+                for side in sides {
+                    let editor = SectionEditor(domain: domain, side: side)
+                    editor.onToggle = { [weak self] included in
+                        if let side {
+                            self?.model.setRecommendationIncluded(side, included)
+                        } else {
+                            self?.model.setIncluded(domain, included)
+                        }
+                    }
+                    sections[Self.sectionKey(domain, side)] = editor
+                    stack.addArrangedSubview(editor)
+                    editor.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
                 }
-                sections[domain.rawValue] = editor
-                stack.addArrangedSubview(editor)
-                editor.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
         }
         intro.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -371,12 +418,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSSearc
 
     private func applyFilter() {
         var visibleGroups = Set<DomainGroup>()
-        for state in model.domains {
-            guard let editor = sections[state.domain.rawValue] else { continue }
-            let visible = isSectionVisible(state)
+        for editor in sections.values {
+            let visible = isEditorVisible(editor)
             editor.isHidden = !visible
             if visible {
-                visibleGroups.insert(state.domain.group)
+                visibleGroups.insert(editor.domain.group)
             }
         }
         for (group, heading) in headings {
@@ -387,20 +433,30 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSSearc
     }
 
     @objc private func toggleVisibleInclusion(_ sender: NSButton) {
-        let visible = model.domains.filter(isSectionVisible)
+        let visible = visibleEditors()
         guard !visible.isEmpty else {
             updateScopeCheckbox()
             return
         }
-        let includeAll = !visible.allSatisfy(\.includeInFetch)
-        model.setIncluded(domains: visible.map(\.domain), included: includeAll)
+        let includeAll = !visible.allSatisfy { editor in
+            model.domains.first { $0.domain == editor.domain }?.isIncluded(editor.side) ?? false
+        }
+        for editor in visible {
+            if let side = editor.side {
+                model.setRecommendationIncluded(side, includeAll)
+            } else {
+                model.setIncluded(editor.domain, includeAll)
+            }
+        }
         updateScopeCheckbox()
     }
 
     private func updateScopeCheckbox() {
-        let visible = model.domains.filter(isSectionVisible)
+        let visible = visibleEditors()
         scopeCheckbox.isEnabled = !visible.isEmpty
-        let included = visible.filter(\.includeInFetch).count
+        let included = visible.filter { editor in
+            model.domains.first { $0.domain == editor.domain }?.isIncluded(editor.side) ?? false
+        }.count
         if visible.isEmpty || included == 0 {
             scopeCheckbox.state = .off
         } else if included == visible.count {
@@ -410,12 +466,36 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSSearc
         }
     }
 
-    private func isSectionVisible(_ state: DomainState) -> Bool {
-        let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !query.isEmpty, !state.domain.title.localizedStandardContains(query) {
-            return false
+    private func visibleEditors() -> [SectionEditor] {
+        sections.values.filter(isEditorVisible)
+    }
+
+    private func editors(for domain: SnapshotDomain) -> [SectionEditor] {
+        if domain == .recommendations {
+            return RecommendationSide.allCases.compactMap { sections[Self.sectionKey(domain, $0)] }
         }
-        if hideEmptyButton.state == .on, state.records.isEmpty, state.phase != .fetching, state.phase != .failed {
+        guard let editor = sections[domain.rawValue] else { return [] }
+        return [editor]
+    }
+
+    private static func sectionKey(_ domain: SnapshotDomain, _ side: RecommendationSide?) -> String {
+        guard let side else { return domain.rawValue }
+        return "\(domain.rawValue):\(side.rawValue)"
+    }
+
+    private func isEditorVisible(_ editor: SectionEditor) -> Bool {
+        guard let state = model.domains.first(where: { $0.domain == editor.domain }) else { return false }
+        let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty {
+            let matches = editor.sectionTitle.localizedStandardContains(query)
+                || state.domain.rawValue.localizedStandardContains(query)
+                || editor.sectionSummary.localizedStandardContains(query)
+            if !matches { return false }
+        }
+        if hideEmptyButton.state == .on,
+           state.records(matching: editor.side).isEmpty,
+           state.phase != .fetching,
+           state.phase != .failed {
             return false
         }
         if selectedPreset != .all, state.domain.sectionPreset != selectedPreset {
@@ -581,6 +661,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSSearc
 @MainActor
 private final class SectionEditor: NSView {
     let domain: SnapshotDomain
+    let side: RecommendationSide?
     var onToggle: ((Bool) -> Void)?
 
     private let checkbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
@@ -594,17 +675,20 @@ private final class SectionEditor: NSView {
     private var isCollapsed = false
 
     var text: String { body.text }
+    var sectionTitle: String { side?.title ?? domain.title }
+    var sectionSummary: String { side?.summary ?? domain.summary }
 
-    init(domain: SnapshotDomain) {
+    init(domain: SnapshotDomain, side: RecommendationSide? = nil) {
         self.domain = domain
+        self.side = side
         super.init(frame: .zero)
         checkbox.target = self
         checkbox.action = #selector(toggled(_:))
-        checkbox.setAccessibilityLabel("Include \(domain.title)")
+        checkbox.setAccessibilityLabel("Include \(sectionTitle)")
         checkbox.setContentHuggingPriority(.required, for: .horizontal)
         checkbox.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        titleButton.title = domain.title
+        titleButton.title = sectionTitle
         titleButton.font = .systemFont(ofSize: 17, weight: .semibold)
         titleButton.alignment = .left
         titleButton.isBordered = false
@@ -670,30 +754,48 @@ private final class SectionEditor: NSView {
     }
 
     func apply(_ state: DomainState) {
-        let included = state.includeInFetch
+        let included = state.isIncluded(side)
+        let recordCount = state.records(matching: side).count
         checkbox.state = included ? .on : .off
-        let status = statusLine(state)
+        let status = statusLine(state, recordCount: recordCount)
         if detail.stringValue != status {
             detail.stringValue = status
         }
-        if body.text != state.bodyText {
-            body.text = state.bodyText
+        let text = state.text(matching: side)
+        if body.text != text {
+            body.text = text
             measuredWidth = 0
-            bodyByteCount = state.bodyText.utf8.count
+            bodyByteCount = text.utf8.count
         }
-        let stats = titleStats(state)
+        let stats = titleStats(count: recordCount)
         if statsLabel.stringValue != stats {
             statsLabel.stringValue = stats
         }
         statsLabel.isHidden = stats.isEmpty
-        body.isHidden = isCollapsed || state.bodyText.isEmpty
+        body.isHidden = isCollapsed || text.isEmpty
         setIncluded(included)
         updateBodyHeight()
     }
 
     override func layout() {
         super.layout()
+        guard !inLiveResize, measuredWidth == 0 else { return }
         updateBodyHeight()
+    }
+
+    func freezeBodyForResize() {
+        body.freezeWidth()
+    }
+
+    func remeasureBody() {
+        guard !isHidden, !body.isHidden else { return }
+        measuredWidth = 0
+        updateBodyHeight()
+    }
+
+    var isOnScreen: Bool {
+        guard let clip = enclosingScrollView?.contentView, window != nil else { return false }
+        return convert(bounds, to: clip).intersects(clip.bounds.insetBy(dx: 0, dy: -240))
     }
 
     @objc private func toggled(_ sender: NSButton) {
@@ -730,8 +832,7 @@ private final class SectionEditor: NSView {
             .withSymbolConfiguration(configuration)
     }
 
-    private func titleStats(_ state: DomainState) -> String {
-        let count = state.records.count
+    private func titleStats(count: Int) -> String {
         guard count > 0 else { return "" }
         let noun = count == 1 ? "record" : "records"
         var parts = ["\(count.formatted()) \(noun)"]
@@ -753,16 +854,16 @@ private final class SectionEditor: NSView {
         bodyHeight?.constant = body.text.isEmpty ? 0 : body.height(for: width)
     }
 
-    private func statusLine(_ state: DomainState) -> String {
+    private func statusLine(_ state: DomainState, recordCount: Int) -> String {
         var parts = [state.domain.rawValue]
         switch state.phase {
         case .idle:
             parts.append("Not fetched yet")
         case .fetching:
             parts.append("Fetching…")
-        case .failed where state.records.isEmpty:
+        case .failed where recordCount == 0:
             parts.append(state.lastError ?? "Could not fetch this section")
-        case .loaded where state.records.isEmpty:
+        case .loaded where recordCount == 0:
             parts.append("No records")
         case .loaded, .failed:
             break
@@ -770,7 +871,7 @@ private final class SectionEditor: NSView {
         if let warning = state.warning {
             parts.append(warning)
         }
-        if state.phase == .failed, !state.records.isEmpty, let error = state.lastError {
+        if state.phase == .failed, recordCount > 0, let error = state.lastError {
             parts.append(error)
         }
         return parts.joined(separator: " · ")
@@ -778,89 +879,77 @@ private final class SectionEditor: NSView {
 }
 
 @MainActor
-private final class PlainTextBlock: NSView, NSUserInterfaceValidations {
-    var text = "" {
-        didSet {
-            guard text != oldValue else { return }
-            lines = text.components(separatedBy: "\n")
-            needsDisplay = true
+private final class PlainTextBlock: NSTextView {
+    private let bodyFont = NSFont.systemFont(ofSize: 13)
+    private var bodyColor: NSColor = .labelColor
+
+    var text: String {
+        get { string }
+        set {
+            guard newValue != string else { return }
+            string = newValue
+            applyBodyAttributes()
         }
     }
-    var textColor: NSColor = .labelColor {
-        didSet { needsDisplay = true }
+
+    override var textColor: NSColor? {
+        get { bodyColor }
+        set {
+            let color = newValue ?? .labelColor
+            guard color != bodyColor else { return }
+            bodyColor = color
+            applyBodyAttributes()
+        }
     }
 
-    private var lines: [String] = []
-    private let font = NSFont.systemFont(ofSize: 13)
-    private lazy var characterWidth = max(("n" as NSString).size(withAttributes: [.font: font]).width, 1)
+    override var acceptsFirstResponder: Bool { !string.isEmpty }
 
-    override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { !text.isEmpty }
+    init() {
+        let storage = NSTextStorage()
+        let layout = NSLayoutManager()
+        storage.addLayoutManager(layout)
+        let container = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        container.widthTracksTextView = false
+        container.heightTracksTextView = false
+        container.lineFragmentPadding = 0
+        layout.allowsNonContiguousLayout = true
+        layout.addTextContainer(container)
+        super.init(frame: .zero, textContainer: container)
+        isEditable = false
+        isSelectable = true
+        isRichText = false
+        drawsBackground = false
+        isVerticallyResizable = false
+        isHorizontallyResizable = false
+        textContainerInset = .zero
+        font = bodyFont
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    func freezeWidth() {
+        guard let container = textContainer, bounds.width > 1 else { return }
+        let size = NSSize(width: bounds.width, height: CGFloat.greatestFiniteMagnitude)
+        guard container.containerSize.width != size.width else { return }
+        container.containerSize = size
+    }
 
     func height(for width: CGFloat) -> CGFloat {
-        guard width > 1, !text.isEmpty else { return 0 }
-        return CGFloat(rowCount(for: width)) * lineHeight
+        guard width > 1, !string.isEmpty, let layout = layoutManager, let container = textContainer else { return 0 }
+        container.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+        layout.ensureLayout(for: container)
+        return ceil(layout.usedRect(for: container).height)
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let width = bounds.width
-        let perLine = charactersPerLine(for: width)
-        let step = lineHeight
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: textColor,
-        ]
-        var row = 0
-        let first = max(0, Int(dirtyRect.minY / step) - 1)
-        let last = Int(ceil(dirtyRect.maxY / step)) + 1
-        for line in lines {
-            let span = rowSpan(for: line, charactersPerLine: perLine)
-            if row + span >= first, row <= last {
-                var index = line.startIndex
-                for piece in 0..<span {
-                    let y = CGFloat(row + piece) * step
-                    let end = line.index(index, offsetBy: perLine, limitedBy: line.endIndex) ?? line.endIndex
-                    if y + step >= dirtyRect.minY, y <= dirtyRect.maxY {
-                        (String(line[index..<end]) as NSString).draw(
-                            in: NSRect(x: 0, y: y, width: width, height: step),
-                            withAttributes: attributes
-                        )
-                    }
-                    index = end
-                }
-            }
-            row += span
-        }
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
-    }
-
-    @objc func copy(_ sender: Any?) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-    }
-
-    func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
-        item.action == #selector(copy(_:)) && !text.isEmpty
-    }
-
-    private var lineHeight: CGFloat { ceil(font.boundingRectForFont.height) + 2 }
-
-    private func charactersPerLine(for width: CGFloat) -> Int {
-        max(Int(width / characterWidth), 8)
-    }
-
-    private func rowSpan(for line: String, charactersPerLine: Int) -> Int {
-        max(1, (max(line.count, 1) + charactersPerLine - 1) / charactersPerLine)
-    }
-
-    private func rowCount(for width: CGFloat) -> Int {
-        let perLine = charactersPerLine(for: width)
-        return lines.reduce(0) { count, line in
-            count + rowSpan(for: line, charactersPerLine: perLine)
-        }
+    private func applyBodyAttributes() {
+        guard let storage = textStorage, storage.length > 0 else { return }
+        storage.setAttributes([
+            .font: bodyFont,
+            .foregroundColor: bodyColor,
+        ], range: NSRange(location: 0, length: storage.length))
     }
 }
 
