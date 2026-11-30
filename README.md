@@ -1,6 +1,6 @@
 # LinkedIn Member Data
 
-<p style="color: red;">This app only works for citizens of the EU and Switzerland. LinkedIn issues the required member token to those members, and the snapshot download depends on it.</p>
+**IMPORTANT!** <p style="color: red;">This app only works for citizens of the EU and Switzerland. LinkedIn issues the required member token to those members, and the snapshot download depends on it.</p>
 
 LinkedIn Member Data is a Mac app that downloads your LinkedIn member snapshot, lets you review it, and writes the sections you choose to Markdown, JSON, or YAML.
 
