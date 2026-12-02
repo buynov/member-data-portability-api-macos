@@ -148,7 +148,16 @@ func snapshotFailuresAndShapes() async throws {
     let noRowsTransport = ScriptedTransport(scripts: [(200, noRows)])
     let noRowsFetched = try await collect(LinkedInClient(transport: noRowsTransport, retry: .immediate).snapshots(for: .events, token: "token"))
     try check(noRowsFetched.records.isEmpty)
+    try check(noRowsFetched.warnings.isEmpty)
     try check(noRowsTransport.urls.count == 1)
+
+    let unrecognizedBody = #"{"elements":[{"snapshotDomain":"PROFILE"}]}"#
+    let unrecognizedTransport = ScriptedTransport(scripts: [(200, unrecognizedBody)])
+    let unrecognized = try await collect(LinkedInClient(transport: unrecognizedTransport, retry: .immediate).snapshots(for: .profile, token: "token"))
+    try check(unrecognized.records.isEmpty)
+    try check(unrecognized.warnings.count == 1)
+    try check(unrecognized.warnings[0].contains("snapshot rows"))
+    try check(unrecognizedTransport.urls.count == 1)
 
     let paged = #"{"elements":[{"snapshotData":[{"N":"1"}]}],"paging":{"start":4,"links":[]}}"#
     let pagedTransport = ScriptedTransport(scripts: [(200, paged)])
@@ -176,6 +185,86 @@ func snapshotFailuresAndShapes() async throws {
             throw CheckFailure("expected a web page decode error, got \(error)")
         }
     }
+}
+
+@MainActor
+func exportKeepsStoredTypes() throws {
+    let model = AppModel()
+    guard let profile = model.domains.firstIndex(where: { $0.domain == .profile }) else {
+        throw CheckFailure("Profile section missing")
+    }
+    model.domains[profile].records = [
+        SnapshotRecord(fields: [
+            JSONField(key: "Zip Code", value: .string("94086")),
+            JSONField(key: "Headline", value: .string("true")),
+            JSONField(key: "Note", value: .string(#"{"City":"Sofia"}"#)),
+            JSONField(key: "Years", value: .number("10")),
+            JSONField(key: "Active", value: .bool(false)),
+            JSONField(key: "Maiden Name", value: .string("")),
+            JSONField(key: "Meta", value: .object([JSONField(key: "City", value: .string("Sofia"))])),
+        ]),
+    ]
+    guard let skills = model.domains.firstIndex(where: { $0.domain == .skills }) else {
+        throw CheckFailure("Skills section missing")
+    }
+    model.domains[skills].includeInFetch = false
+    model.domains[skills].records = [
+        SnapshotRecord(fields: [JSONField(key: "Name", value: .string("Swift"))]),
+    ]
+    guard let recommendations = model.domains.firstIndex(where: { $0.domain == .recommendations }) else {
+        throw CheckFailure("Recommendations section missing")
+    }
+    model.domains[recommendations].records = [
+        SnapshotRecord(fields: [
+            JSONField(key: "First Name", value: .string("Ada")),
+            JSONField(key: "Status", value: .string("VISIBLE")),
+        ]),
+        SnapshotRecord(fields: [
+            JSONField(key: "First Name", value: .string("Grace")),
+            JSONField(key: "Text", value: .string("Well done")),
+        ]),
+    ]
+
+    let document = model.exportDocument(exportedAt: Date(timeIntervalSince1970: 1_577_937_845))
+    try check(document.domains.map(\.exportName) == ["PROFILE", "RECOMMENDATIONS"])
+    let fields = document.domains[0].records[0].fields
+    try check(fields.map(\.key) == ["Zip Code", "Headline", "Note", "Years", "Active", "Meta"])
+    try check(fields[0].value == .string("94086"))
+    try check(fields[1].value == .string("true"))
+    try check(fields[2].value == .string(#"{"City":"Sofia"}"#))
+    try check(fields[3].value == .number("10"))
+    try check(fields[4].value == .bool(false))
+    guard case .object(let meta) = fields[5].value else {
+        throw CheckFailure("Meta should stay an object")
+    }
+    try check(meta.first?.value == .string("Sofia"))
+
+    let json = ExportText.json(document)
+    let parsed = try JSONParser.parse(Data(json.utf8))
+    guard case .object(let root) = parsed,
+          case .object(let domains) = root.first(where: { $0.key == "domains" })?.value,
+          case .array(let profiles) = domains.first(where: { $0.key == "PROFILE" })?.value,
+          case .object(let profileFields) = profiles.first
+    else {
+        throw CheckFailure("JSON shape")
+    }
+    try check(profileFields.first { $0.key == "Zip Code" }?.value == .string("94086"))
+    try check(profileFields.first { $0.key == "Headline" }?.value == .string("true"))
+    try check(profileFields.contains { $0.key == "Maiden Name" } == false)
+    try check(domains.map(\.key) == ["PROFILE", "RECOMMENDATIONS"])
+    guard case .array(let recommendations) = domains.first(where: { $0.key == "RECOMMENDATIONS" })?.value else {
+        throw CheckFailure("Recommendations missing")
+    }
+    try check(recommendations.count == 2)
+
+    let yaml = ExportText.yaml(document)
+    try check(yaml.contains("\"Zip Code\": \"94086\""))
+    try check(yaml.contains("\"Headline\": \"true\""))
+    try check(!yaml.contains("Maiden Name"))
+    try check(yaml.contains("\"RECOMMENDATIONS\""))
+    try check(yaml.contains("Well done"))
+    try check(!yaml.contains("RECOMMENDATIONS_GIVEN"))
+    try check(!yaml.contains("RECOMMENDATIONS_RECEIVED"))
 }
 
 @MainActor
@@ -214,14 +303,12 @@ func appModelFiltersAndFetch() async throws {
         guard let recommendations = model.domains.firstIndex(where: { $0.domain == .recommendations }) else {
             throw CheckFailure("Recommendations section missing")
         }
-        model.domains[recommendations].receivedText = "Status: VISIBLE"
-        model.domains[recommendations].givenText = "Text: Well done"
-        model.setRecommendationIncluded(.given, false)
+        model.domains[recommendations].bodyText = "First Name: Ada\nStatus: VISIBLE"
         try check(model.exportRecordCount == 2)
         let exported = model.exportSections().filter { $0.domain == .recommendations }
-        try check(exported.map(\.title) == ["Recommendations received"])
-        model.domains[recommendations].receivedText = ""
-        model.domains[recommendations].givenText = ""
+        try check(exported.map(\.title) == ["Recommendations"])
+        try check(exported.first?.content.contains("Status: VISIBLE") == true)
+        model.domains[recommendations].bodyText = ""
         model.setIncluded(.skills, false)
         try check(model.exportRecordCount == 0)
         model.domainFilter = .included
@@ -271,6 +358,86 @@ func appModelFiltersAndFetch() async throws {
         try check(model.alert?.showsTokenButton == true)
         try check(!model.isFetching)
         try check(rejected.urls.count == 1)
+}
+
+@MainActor
+func incompleteFetchesStayVisible() async throws {
+    let first = #"{"elements":[{"snapshotData":[{"Name":"Ada"}]}],"paging":{"start":0,"links":[{"rel":"next","href":"/rest/memberSnapshotData?q=criteria&domain=SKILLS&start=1"}]}}"#
+    let failure = (500, #"{"message":"unavailable"}"#)
+    let transport = ScriptedTransport(scripts: [(200, first), failure, failure, failure, failure])
+    let model = AppModel()
+    model.token = "token"
+    model.client = LinkedInClient(transport: transport, retry: .immediate)
+    model.refetch(.skills)
+    let deadline = Date().addingTimeInterval(8)
+    while Date() < deadline, model.isFetching || !model.sessionLogs.contains(where: { $0.message.hasPrefix("Fetch finished") }) {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    let skills = model.domains.first { $0.domain == .skills }
+    try check(skills?.phase == .failed, model.sessionLogs.map(\.message).joined(separator: " | "))
+    try check(skills?.records.count == 1)
+    try check(skills?.lastError?.contains("unavailable") == true)
+    try check(skills?.bodyText.contains("Name: Ada") == true)
+    try check(model.statusMessage.contains("failed"))
+
+    let unrecognizedModel = AppModel()
+    unrecognizedModel.token = "token"
+    unrecognizedModel.client = LinkedInClient(
+        transport: ScriptedTransport(scripts: [(200, #"{"elements":[{"snapshotDomain":"PROFILE"}]}"#)]),
+        retry: .immediate
+    )
+    unrecognizedModel.refetch(.profile)
+    let unrecognizedDeadline = Date().addingTimeInterval(8)
+    while Date() < unrecognizedDeadline, unrecognizedModel.isFetching || !unrecognizedModel.sessionLogs.contains(where: { $0.message.hasPrefix("Fetch finished") }) {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    let profile = unrecognizedModel.domains.first { $0.domain == .profile }
+    try check(profile?.phase == .loaded)
+    try check(profile?.records.isEmpty == true)
+    try check(profile?.warning?.contains("snapshot rows") == true)
+    try check(profile?.lastError == nil)
+
+    let stalled = StallTransport()
+    let cancelModel = AppModel()
+    cancelModel.token = "token"
+    cancelModel.client = LinkedInClient(transport: stalled, maxPages: 3, retry: .immediate)
+    cancelModel.refetch(.inbox)
+    let started = Date().addingTimeInterval(8)
+    while Date() < started, (cancelModel.domains.first { $0.domain == .inbox }?.records.isEmpty != false) {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    try check(cancelModel.domains.first { $0.domain == .inbox }?.records.count == 1)
+    cancelModel.stopFetching()
+    let stopped = Date().addingTimeInterval(8)
+    while Date() < stopped, cancelModel.isFetching {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    let inbox = cancelModel.domains.first { $0.domain == .inbox }
+    try check(!cancelModel.isFetching)
+    try check(inbox?.phase == .loaded)
+    try check(inbox?.records.count == 1)
+    try check(inbox?.warning == "Download stopped before this section finished.")
+    try check(inbox?.lastError == nil)
+}
+
+private final class StallTransport: PageTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var callCount = 0
+
+    func get(url: URL, headers: [String: String]) async throws -> HTTPResponse {
+        let call: Int = {
+            lock.lock()
+            defer { lock.unlock() }
+            callCount += 1
+            return callCount
+        }()
+        if call == 1 {
+            let body = #"{"elements":[{"snapshotData":[{"Name":"Ada"}]}]}"#
+            return HTTPResponse(status: 200, headers: [:], body: Data(body.utf8))
+        }
+        try await Task.sleep(nanoseconds: 30_000_000_000)
+        throw CancellationError()
+    }
 }
 
 private func expectStatus(_ status: Int, body: String, error matches: (LinkedInError) -> Bool) async throws {

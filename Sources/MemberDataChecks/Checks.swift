@@ -222,6 +222,18 @@ func doesNotFollowOffHostNextLink() async throws {
     try check(fetched.warnings.count == 1)
 }
 
+func sameRowsWithDifferentPagingStop() async throws {
+    let first = #"{"elements":[{"snapshotData":[{"First Name":"Ada","Status":"VISIBLE"}]}],"paging":{"start":0,"count":10,"links":[]}}"#
+    let second = #"{"elements":[{"snapshotData":[{"Status":"VISIBLE","First Name":"Ada"}]}],"paging":{"start":1,"count":10,"links":[]}}"#
+    let transport = ScriptedTransport(scripts: [(200, first), (200, second)])
+    let client = LinkedInClient(transport: transport, maxPages: 5, retry: .immediate)
+    let fetched = try await collect(client.snapshots(for: .recommendations, token: "token"))
+    try check(fetched.records.count == 1)
+    try check(field(fetched.records[0], "First Name") == "Ada")
+    try check(fetched.warnings.count == 1)
+    try check(transport.urls.count == 2)
+}
+
 func repeatedPageStops() async throws {
     let body = #"{"elements":[{"snapshotData":[{"First Name":"Tom"}]}]}"#
     let transport = ScriptedTransport { _ in
@@ -437,8 +449,10 @@ struct MemberDataChecksMain {
             try await rateLimitRetries()
             try await doesNotFollowOffHostNextLink()
             try await repeatedPageStops()
+            try await sameRowsWithDifferentPagingStop()
             try await pageCap()
             try exportSelectionOrderAndFormats()
+            try exportKeepsStoredTypes()
             try sectionTextRoundTrip()
             try jsonEdgesAndEncoding()
             try sectionTextEdges()
@@ -447,6 +461,7 @@ struct MemberDataChecksMain {
             try domainCatalog()
             try await snapshotFailuresAndShapes()
             try await appModelFiltersAndFetch()
+            try await incompleteFetchesStayVisible()
             print("All checks passed")
         } catch {
             fputs(String(describing: error) + "\n", stderr)

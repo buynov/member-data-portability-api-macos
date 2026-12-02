@@ -195,7 +195,7 @@ public enum SnapshotDomain: String, CaseIterable, Identifiable, Sendable {
         case .endorsements:
             Details("Endorsements", "Contains details of given and received endorsements.", .network, false)
         case .recommendations:
-            Details("Recommendations", "Recommendations received and given by the member. Received records include a Status field; given records do not.", .network, false)
+            Details("Recommendations", "The recommendations LinkedIn returned for this account. The snapshot has one RECOMMENDATIONS list.", .network, false)
         case .groups:
             Details("Groups", "LinkedIn groups that the member is a part of.", .network, false)
         case .events:
@@ -333,8 +333,8 @@ public enum RecommendationSide: String, CaseIterable, Sendable {
 
     public var summary: String {
         switch self {
-        case .received: "Recommendations other members wrote for you. These records include a Status field."
-        case .given: "Recommendations you wrote for other members. These records have no Status field."
+        case .received: "Recommendations other members wrote for you."
+        case .given: "Recommendations you wrote for other members."
         }
     }
 
@@ -345,9 +345,16 @@ public enum RecommendationSide: String, CaseIterable, Sendable {
         }
     }
 
-    /// Received recommendations are the rows that include a non-empty Status field, such as VISIBLE.
+    /// The snapshot uses the same fields for both directions, including Status. A row matches a side only when its fields name that side.
     public func matches(_ record: SnapshotRecord) -> Bool {
-        let received = record.fields.contains { $0.key == "Status" && !$0.value.isBlank }
-        return self == .received ? received : !received
+        let keys = record.fields.map { $0.key.lowercased() }
+        let given = keys.contains { $0.contains("recommendee") || $0.contains("given") }
+        let received = keys.contains { $0.contains("recommender") || $0.contains("received") }
+        switch self {
+        case .received:
+            return received && !given
+        case .given:
+            return given && !received
+        }
     }
 }

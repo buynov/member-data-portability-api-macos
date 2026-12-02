@@ -57,18 +57,20 @@ func recommendationStatusSplitsReceivedFromGiven() throws {
         JSONField(key: "First Name", value: .string("Ada")),
         JSONField(key: "Status", value: .string("VISIBLE")),
     ])
-    let given = SnapshotRecord(fields: [
-        JSONField(key: "First Name", value: .string("Grace")),
+    let namedGiven = SnapshotRecord(fields: [
+        JSONField(key: "Recommendee First Name", value: .string("Grace")),
+        JSONField(key: "Status", value: .string("VISIBLE")),
         JSONField(key: "Text", value: .string("Well done")),
     ])
-    let blankStatus = SnapshotRecord(fields: [
-        JSONField(key: "First Name", value: .string("Lin")),
-        JSONField(key: "Status", value: .string("  ")),
+    let namedReceived = SnapshotRecord(fields: [
+        JSONField(key: "Recommender First Name", value: .string("Lin")),
+        JSONField(key: "Status", value: .string("VISIBLE")),
     ])
-    try check(RecommendationSide.received.matches(received))
-    try check(RecommendationSide.given.matches(given))
-    try check(RecommendationSide.given.matches(blankStatus))
-    try check(!RecommendationSide.received.matches(given))
+    try check(!RecommendationSide.received.matches(received))
+    try check(!RecommendationSide.given.matches(received))
+    try check(RecommendationSide.given.matches(namedGiven))
+    try check(RecommendationSide.received.matches(namedReceived))
+    try check(!RecommendationSide.given.matches(namedReceived))
 
     let sections = [
         ExportedSection(
@@ -80,7 +82,7 @@ func recommendationStatusSplitsReceivedFromGiven() throws {
         ),
         ExportedSection(
             domain: .recommendations,
-            content: SectionText.render([given]),
+            content: SectionText.render([namedGiven]),
             title: RecommendationSide.given.title,
             summary: RecommendationSide.given.summary,
             exportName: RecommendationSide.given.exportName

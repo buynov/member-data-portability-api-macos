@@ -5,7 +5,7 @@ enum KeychainStore {
     private static let service = "local.memberdata"
     private static let account = "linkedin-access-token"
 
-    static func load() -> String? {
+    static func load() throws -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -15,8 +15,16 @@ enum KeychainStore {
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        if status == errSecItemNotFound {
+            return nil
+        }
+        guard status == errSecSuccess, let data = item as? Data else {
+            throw KeychainError.status(status)
+        }
+        guard let token = String(data: data, encoding: .utf8) else {
+            throw KeychainError(status: errSecDecode, message: "The saved access token could not be read.")
+        }
+        return token.isEmpty ? nil : token
     }
 
     static func save(_ token: String) throws {
@@ -58,14 +66,18 @@ enum KeychainStore {
 
 struct KeychainError: Error, LocalizedError {
     var status: OSStatus
+    var message: String?
 
     static func status(_ status: OSStatus) -> KeychainError {
-        KeychainError(status: status)
+        KeychainError(status: status, message: nil)
     }
 
     var errorDescription: String? {
-        if let message = SecCopyErrorMessageString(status, nil) as String? {
+        if let message {
             return message
+        }
+        if let text = SecCopyErrorMessageString(status, nil) as String? {
+            return text
         }
         return "Keychain error \(status)."
     }

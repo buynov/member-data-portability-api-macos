@@ -83,6 +83,6 @@ Export is available once at least one checked section has text. Use the **Export
 
 The save panel opens in Documents. The suggested name is `linkedin-member-data-YYYY-MM-DD` with the extension `md`, `json`, or `yaml`.
 
-Only checked sections with text are written, in the order they appear in the document. Markdown keeps that text under each section title. JSON and YAML turn `Key: value` lines into fields. Records are separated by a line that contains only `---`. A section that is ordinary prose becomes one `Text` field. Empty values are left out of the on-screen text, so they are absent from the file as well.
+Only checked sections with records are written, in the order they appear in the document. Markdown keeps the on-screen text under each section title. JSON and YAML write the fetched records and keep each value's original type, so a zip code, phone number, or other text stays text. Empty values are left out of the on-screen text and out of the file as well.
 
 Fetched data stays in memory until you quit. Quit and reopen, and the sections are empty until the next fetch. A token saved in the Keychain is still there.

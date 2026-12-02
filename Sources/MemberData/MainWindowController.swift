@@ -204,22 +204,13 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSSearc
             heading.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             stack.setCustomSpacing(8, after: heading)
             for domain in SnapshotDomain.allCases where domain.group == group {
-                let sides: [RecommendationSide?] = domain == .recommendations
-                    ? RecommendationSide.allCases.map { Optional($0) }
-                    : [nil]
-                for side in sides {
-                    let editor = SectionEditor(domain: domain, side: side)
-                    editor.onToggle = { [weak self] included in
-                        if let side {
-                            self?.model.setRecommendationIncluded(side, included)
-                        } else {
-                            self?.model.setIncluded(domain, included)
-                        }
-                    }
-                    sections[Self.sectionKey(domain, side)] = editor
-                    stack.addArrangedSubview(editor)
-                    editor.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+                let editor = SectionEditor(domain: domain)
+                editor.onToggle = { [weak self] included in
+                    self?.model.setIncluded(domain, included)
                 }
+                sections[domain.rawValue] = editor
+                stack.addArrangedSubview(editor)
+                editor.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
         }
         intro.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -471,16 +462,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSSearc
     }
 
     private func editors(for domain: SnapshotDomain) -> [SectionEditor] {
-        if domain == .recommendations {
-            return RecommendationSide.allCases.compactMap { sections[Self.sectionKey(domain, $0)] }
-        }
         guard let editor = sections[domain.rawValue] else { return [] }
         return [editor]
-    }
-
-    private static func sectionKey(_ domain: SnapshotDomain, _ side: RecommendationSide?) -> String {
-        guard let side else { return domain.rawValue }
-        return "\(domain.rawValue):\(side.rawValue)"
     }
 
     private func isEditorVisible(_ editor: SectionEditor) -> Bool {
@@ -645,11 +628,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSSearc
         let remember = (objc_getAssociatedObject(sheet, TokenAssociation.remember) as? NSButton)?.state == .on
         let draft = (plain?.isHidden == false ? plain?.stringValue : secure?.stringValue) ?? ""
         if let message = model.applyToken(draft, remember: remember) {
-            let tokenWasAccepted = !model.token.isEmpty && message.contains("Keychain")
-            if !tokenWasAccepted {
-                (objc_getAssociatedObject(sheet, TokenAssociation.error) as? NSTextField)?.stringValue = message
-                return
-            }
+            (objc_getAssociatedObject(sheet, TokenAssociation.error) as? NSTextField)?.stringValue = message
+            return
         }
         window.endSheet(sheet)
         if !model.token.isEmpty {
@@ -863,7 +843,7 @@ private final class SectionEditor: NSView {
             parts.append("Fetching…")
         case .failed where recordCount == 0:
             parts.append(state.lastError ?? "Could not fetch this section")
-        case .loaded where recordCount == 0:
+        case .loaded where recordCount == 0 && state.warning == nil:
             parts.append("No records")
         case .loaded, .failed:
             break

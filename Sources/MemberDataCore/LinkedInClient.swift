@@ -207,6 +207,7 @@ public struct LinkedInClient: Sendable {
 
         var url = try makeURL(domain: domain, start: nil)
         var seen: Set<String> = []
+        var seenRows: Set<String> = []
         var previousBody: Data?
         var pages = 0
 
@@ -236,8 +237,17 @@ public struct LinkedInClient: Sendable {
                     throw LinkedInError.decoding("Could not read \(domain.title).")
                 }
                 pages += 1
-                if !page.records.isEmpty {
-                    continuation.yield(.page(records: page.records, page: pages))
+                if page.unrecognized && page.records.isEmpty {
+                    continuation.yield(.warning("Stopped \(domain.title) because the response did not contain snapshot rows."))
+                    return
+                }
+                let fresh = page.records.filter { seenRows.insert(rowSignature($0)).inserted }
+                if !page.records.isEmpty && fresh.isEmpty {
+                    continuation.yield(.warning("Stopped \(domain.title) because LinkedIn repeated a page."))
+                    return
+                }
+                if !fresh.isEmpty {
+                    continuation.yield(.page(records: fresh, page: pages))
                 }
                 if let next = page.nextURL {
                     guard isSnapshotURL(next) else {
@@ -406,7 +416,7 @@ public struct LinkedInClient: Sendable {
         if let message = fields.first(where: { $0.key == "message" })?.value.inlineText.lowercased(),
            message.contains("no data found"),
            !fields.contains(where: { $0.key == "elements" }) {
-            return ParsedPage(records: [], nextURL: nil, startIndex: nil)
+            return ParsedPage(records: [], nextURL: nil, startIndex: nil, unrecognized: false)
         }
         let elementsValue = fields.first { $0.key == "elements" }?.value
         let elements: [JSONValue]
@@ -422,8 +432,12 @@ public struct LinkedInClient: Sendable {
         }
 
         var records: [SnapshotRecord] = []
+        var unrecognized = false
         for element in elements {
-            guard case .object(let elementFields) = element else { continue }
+            guard case .object(let elementFields) = element else {
+                unrecognized = true
+                continue
+            }
             let dataValue = elementFields.first { $0.key == "snapshotData" }?.value
             switch dataValue {
             case .array(let rows):
@@ -435,7 +449,7 @@ public struct LinkedInClient: Sendable {
                     records.append(record(from: dataValue))
                 }
             default:
-                break
+                unrecognized = true
             }
         }
 
@@ -443,8 +457,15 @@ public struct LinkedInClient: Sendable {
         return ParsedPage(
             records: records,
             nextURL: nextURL(in: paging),
-            startIndex: startIndex(in: paging)
+            startIndex: startIndex(in: paging),
+            unrecognized: unrecognized && records.isEmpty
         )
+    }
+
+    /// Paging metadata can change while the rows stay the same. Compare the row contents, not the whole response.
+    private func rowSignature(_ record: SnapshotRecord) -> String {
+        let ordered = record.fields.sorted { $0.key < $1.key }
+        return JSONValue.object(ordered).jsonText(pretty: false)
     }
 
     private func record(from value: JSONValue) -> SnapshotRecord {
@@ -493,6 +514,7 @@ private struct ParsedPage {
     var records: [SnapshotRecord]
     var nextURL: URL?
     var startIndex: Int?
+    var unrecognized: Bool
 }
 
 private let logger = Logger(subsystem: "local.memberdata", category: "snapshot")

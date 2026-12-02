@@ -144,11 +144,6 @@ public final class AppModel {
 
     public var exportRecordCount: Int {
         domains.reduce(0) { count, state in
-            if state.domain == .recommendations {
-                return count + RecommendationSide.allCases.filter { side in
-                    state.isIncluded(side) && !state.text(matching: side).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                }.count
-            }
             let included = state.includeInFetch && !state.bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             return count + (included ? 1 : 0)
         }
@@ -157,15 +152,23 @@ public final class AppModel {
     public func onLaunch() {
         guard !didLaunch else { return }
         didLaunch = true
-        if let saved = KeychainStore.load(), !saved.isEmpty {
-            token = saved
-            rememberToken = true
-            notify()
-            fetchAll()
-        } else {
-            isShowingTokenSheet = true
-            notify()
+        do {
+            if let saved = try KeychainStore.load() {
+                token = saved
+                rememberToken = true
+                notify()
+                fetchAll()
+                return
+            }
+        } catch {
+            alert = AppAlert(
+                title: "Keychain",
+                message: "The saved access token could not be read. \(error.localizedDescription)",
+                showsTokenButton: true
+            )
         }
+        isShowingTokenSheet = true
+        notify()
     }
 
     public func consumeAlert() -> AppAlert? {
@@ -183,7 +186,7 @@ public final class AppModel {
             do {
                 try KeychainStore.delete()
             } catch {
-                return "The token was cleared in the app, but the Keychain item could not be removed. \(error.localizedDescription)"
+                return "The token was cleared in the app, but the Keychain item could not be removed. \(error.localizedDescription) Click Done to try again."
             }
             return nil
         }
@@ -199,13 +202,14 @@ public final class AppModel {
             do {
                 try KeychainStore.save(clean)
             } catch {
-                return "The token will be used for this session, but it could not be saved in the Keychain. \(error.localizedDescription)"
+                rememberToken = false
+                return "Could not save the token in the Keychain. \(error.localizedDescription) Turn off Save in Keychain and click Done to use it for this session."
             }
         } else {
             do {
                 try KeychainStore.delete()
             } catch {
-                return "The token will be used for this session, but the old Keychain item could not be removed. \(error.localizedDescription)"
+                return "The old Keychain item could not be removed. \(error.localizedDescription) Click Done to try again."
             }
         }
         return nil
@@ -320,21 +324,9 @@ public final class AppModel {
     }
 
     public func exportSections() -> [ExportedSection] {
-        domains.flatMap { state -> [ExportedSection] in
-            if state.domain == .recommendations {
-                return RecommendationSide.allCases.compactMap { side in
-                    guard state.isIncluded(side) else { return nil }
-                    return ExportedSection(
-                        domain: state.domain,
-                        content: state.text(matching: side),
-                        title: side.title,
-                        summary: side.summary,
-                        exportName: side.exportName
-                    )
-                }
-            }
-            guard state.includeInFetch else { return [] }
-            return [ExportedSection(domain: state.domain, content: state.bodyText)]
+        domains.compactMap { state in
+            guard state.includeInFetch else { return nil }
+            return ExportedSection(domain: state.domain, content: state.bodyText)
         }
     }
 
@@ -380,33 +372,47 @@ public final class AppModel {
         fetchTask?.cancel()
     }
 
+    /// JSON and YAML come from the fetched records, so a string that looks like a number or JSON stays a string.
+    /// Markdown keeps the on-screen section text.
+    public func exportDocument(exportedAt: Date) -> ExportDocument {
+        var exported: [ExportDocument.Domain] = []
+        for state in domains {
+            guard state.includeInFetch else { continue }
+            let records = exportableRecords(state.records)
+            guard !records.isEmpty else { continue }
+            exported.append(ExportDocument.Domain(domain: state.domain, records: records))
+        }
+        return ExportDocument(exportedAt: exportedAt, domains: exported)
+    }
+
     public func export(_ format: ExportFormat) {
         prepareExport?()
-        let sections = exportSections()
-        let meaningful = sections.filter {
-            !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        guard !meaningful.isEmpty else {
-            alert = AppAlert(
-                title: "Nothing to export",
-                message: "Turn on at least one section that has text."
-            )
-            notify()
-            return
-        }
         let exportedAt = Date()
         let text: String
+        let sectionCount: Int
         switch format {
-        case .json:
-            text = ExportText.json(ExportText.structured(sections: meaningful, exportedAt: exportedAt))
-        case .yaml:
-            text = ExportText.yaml(ExportText.structured(sections: meaningful, exportedAt: exportedAt))
+        case .json, .yaml:
+            let document = exportDocument(exportedAt: exportedAt)
+            guard !document.domains.isEmpty else {
+                presentNothingToExport()
+                return
+            }
+            text = format == .json ? ExportText.json(document) : ExportText.yaml(document)
+            sectionCount = document.domains.count
         case .markdown:
+            let meaningful = exportSections().filter {
+                !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            guard !meaningful.isEmpty else {
+                presentNothingToExport()
+                return
+            }
             text = ExportText.markdown(sections: meaningful, exportedAt: exportedAt)
+            sectionCount = meaningful.count
         }
         switch ExportPanel.write(text: text, format: format) {
         case .saved(let url):
-            statusMessage = "Exported \(meaningful.count) sections to \(url.lastPathComponent)."
+            statusMessage = "Exported \(sectionCount) sections to \(url.lastPathComponent)."
         case .cancelled:
             break
         case .failed(let message):
@@ -424,16 +430,20 @@ public final class AppModel {
         notify()
     }
 
-    private func makeExportDocument() -> ExportDocument {
-        let inputs = domains.map { state in
-            DomainExportInput(
-                domain: state.domain,
-                include: state.includeInFetch,
-                records: state.records,
-                selectedIDs: state.selectedRecordIDs
-            )
+    private func exportableRecords(_ records: [SnapshotRecord]) -> [SnapshotRecord] {
+        records.compactMap { record in
+            let fields = record.fields.filter { !$0.value.isBlank }
+            guard !fields.isEmpty else { return nil }
+            return SnapshotRecord(id: record.id, fields: fields)
         }
-        return ExportDocument.make(from: inputs, exportedAt: Date())
+    }
+
+    private func presentNothingToExport() {
+        alert = AppAlert(
+            title: "Nothing to export",
+            message: "Turn on at least one section that has text."
+        )
+        notify()
     }
 
     private func startFetch(_ targets: [SnapshotDomain]) {
@@ -524,6 +534,9 @@ public final class AppModel {
                 }
                 updateStatus()
             }
+            if Task.isCancelled {
+                throw CancellationError()
+            }
             guard generation == fetchGeneration else { return }
             let records = domains.first { $0.domain == domain }?.records ?? []
             let texts = await renderedTexts(for: domain, records: records)
@@ -534,12 +547,7 @@ public final class AppModel {
                 state.receivedText = texts.received
                 state.givenText = texts.given
             }
-            if domain == .recommendations {
-                let received = records.filter(RecommendationSide.received.matches).count
-                log("Recommendations: finished with \(received) received, \(records.count - received) given")
-            } else {
-                log(records.isEmpty ? "\(domain.title): no records" : "\(domain.title): finished with \(records.count) records")
-            }
+            log(records.isEmpty ? "\(domain.title): no records" : "\(domain.title): finished with \(records.count) records")
         } catch is CancellationError {
             guard generation == fetchGeneration else { return }
             let records = domains.first { $0.domain == domain }?.records ?? []
@@ -549,6 +557,7 @@ public final class AppModel {
                 if state.phase == .fetching {
                     state.phase = records.isEmpty ? .idle : .loaded
                 }
+                state.warning = "Download stopped before this section finished."
                 state.bodyText = texts.body
                 state.receivedText = texts.received
                 state.givenText = texts.given
@@ -561,7 +570,7 @@ public final class AppModel {
             guard generation == fetchGeneration else { return }
             update(domain) { state in
                 state.lastError = error.userMessage
-                state.phase = records.isEmpty ? .failed : .loaded
+                state.phase = .failed
                 state.bodyText = texts.body
                 state.receivedText = texts.received
                 state.givenText = texts.given
@@ -581,7 +590,7 @@ public final class AppModel {
             guard generation == fetchGeneration else { return }
             update(domain) { state in
                 state.lastError = error.localizedDescription
-                state.phase = records.isEmpty ? .failed : .loaded
+                state.phase = .failed
                 state.bodyText = texts.body
                 state.receivedText = texts.received
                 state.givenText = texts.given
@@ -590,13 +599,8 @@ public final class AppModel {
         }
     }
 
-    private func renderedTexts(for domain: SnapshotDomain, records: [SnapshotRecord]) async -> (body: String, received: String, given: String) {
-        guard domain == .recommendations else {
-            return (await renderedBody(records), "", "")
-        }
-        async let received = renderedBody(records.filter(RecommendationSide.received.matches))
-        async let given = renderedBody(records.filter(RecommendationSide.given.matches))
-        return await ("", received, given)
+    private func renderedTexts(for _: SnapshotDomain, records: [SnapshotRecord]) async -> (body: String, received: String, given: String) {
+        (await renderedBody(records), "", "")
     }
 
     private func renderedBody(_ records: [SnapshotRecord]) async -> String {
